@@ -68,8 +68,9 @@ const YOUTUBE_API_KEY = process.env.YOUTUBE_API_KEY;
 
 // Route 1 : Obtenir toutes les vidéos
 app.get('/api/videos', (req, res) => {
-    // Renvoie simplement le cache en mémoire
-    res.json(allVideos);
+    // Renvoie simplement le cache en mémoire, trié
+    const sortedVideos = [...allVideos].sort((a, b) => b.id.localeCompare(a.id));
+    res.json(sortedVideos);
 });
 
 // Route 2 : Ajouter une nouvelle vidéo
