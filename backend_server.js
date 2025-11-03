@@ -1,7 +1,7 @@
 /*
 * ===============================================
 * SERVEUR BACKEND POUR LA PLATEFORME VIDÉO ISC
-* VRAIE BASE DE DONNÉES (POSTGRESQL)
+* VRAIE BASE DE DONNÉES (Fichier JSON persistant)
 * ===============================================
 */
 
@@ -11,48 +11,48 @@ import https from 'https';
 import axios from 'axios';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import pg from 'pg'; // Importe le pilote PostgreSQL
-
-const { Pool } = pg;
-
-// --- Connexion à la base de données ---
-// Render fournit cette URL automatiquement via les Variables d'Environnement
-const dbUrl = process.env.DATABASE_URL;
-
-const pool = new Pool({
-    connectionString: dbUrl,
-    ssl: {
-        rejectUnauthorized: false // Requis pour les connexions à Render
-    }
-});
-
-// --- Initialisation de la base de données ---
-// Crée la table "videos" si elle n'existe pas au démarrage
-const initDb = async () => {
-    try {
-        await pool.query(`
-            CREATE TABLE IF NOT EXISTS videos (
-                id SERIAL PRIMARY KEY,
-                youtubeVideoId VARCHAR(20) NOT NULL,
-                title VARCHAR(255) NOT NULL,
-                uploader VARCHAR(255),
-                keywords TEXT[],
-                summary TEXT,
-                adminAnnotation TEXT,
-                viewCount INTEGER,
-                createdAt TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            );
-        `);
-        console.log("Base de données initialisée (Table 'videos' vérifiée/créée).");
-    } catch (err) {
-        console.error("ERREUR lors de l'initialisation de la DB:", err.stack);
-    }
-};
+import fs from 'fs/promises'; // Importe le système de fichiers
 
 const app = express();
 const port = process.env.PORT || 3000;
 
-// Pour servir les fichiers statiques (notre index.html)
+// --- Chemin vers notre base de données JSON ---
+// Render monte le disque persistant sur '/var/data'
+// Nous allons y stocker notre base de données.
+const DATA_DIR = process.env.RENDER_DISK_MOUNT_PATH || '.';
+const DB_PATH = path.join(DATA_DIR, 'db.json');
+
+// --- Initialisation de la base de données ---
+let allVideos = []; // Cache en mémoire
+
+const initDb = async () => {
+    try {
+        // Essaye de lire le fichier de la base de données
+        const data = await fs.readFile(DB_PATH, 'utf-8');
+        allVideos = JSON.parse(data);
+        console.log(`Base de données chargée depuis ${DB_PATH}. ${allVideos.length} vidéos trouvées.`);
+    } catch (err) {
+        // Si le fichier n'existe pas (premier démarrage), on le crée
+        if (err.code === 'ENOENT') {
+            console.log("Base de données non trouvée. Création d'un nouveau fichier db.json...");
+            await fs.writeFile(DB_PATH, JSON.stringify([]), 'utf-8');
+            allVideos = [];
+        } else {
+            console.error("ERREUR lors de la lecture de la DB:", err.stack);
+        }
+    }
+};
+
+// --- Fonction pour sauvegarder la DB ---
+const saveDb = async () => {
+    try {
+        await fs.writeFile(DB_PATH, JSON.stringify(allVideos, null, 2), 'utf-8');
+        console.log(`Base de données sauvegardée sur ${DB_PATH}.`);
+    } catch (err) {
+        console.error("ERREUR lors de la sauvegarde de la DB:", err.stack);
+    }
+};
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -67,22 +67,15 @@ const YOUTUBE_API_KEY = process.env.YOUTUBE_API_KEY;
 // ===============================================
 
 // Route 1 : Obtenir toutes les vidéos
-app.get('/api/videos', async (req, res) => {
-    try {
-        // Lit depuis la DB, en triant par la plus récente
-        const result = await pool.query('SELECT * FROM videos ORDER BY createdAt DESC');
-        res.json(result.rows);
-    } catch (err) {
-        console.error(err);
-        res.status(500).json({ message: "Erreur lors de la lecture de la base de données." });
-    }
+app.get('/api/videos', (req, res) => {
+    // Renvoie simplement le cache en mémoire
+    res.json(allVideos);
 });
 
 // Route 2 : Ajouter une nouvelle vidéo
 app.post('/api/add-video', async (req, res) => {
     const { videoUrl, adminAnnotation } = req.body;
     
-    // --- Extraction de l'ID ---
     let videoId = null;
     try {
         const url = new URL(videoUrl);
@@ -93,7 +86,7 @@ app.post('/api/add-video', async (req, res) => {
     }
     if (!videoId) return res.status(400).json({ message: "ID vidéo non trouvé." });
 
-    // --- Simulation de l'analyse IA (pour l'instant) ---
+    // Simulation de l'analyse IA
     const simulatedData = {
         title: "Titre Simulé (en attente de l'API YT)",
         uploader: "Chaîne Simulée",
@@ -102,7 +95,6 @@ app.post('/api/add-video', async (req, res) => {
         viewCount: 0
     };
 
-    // --- Appel (futur) à l'API YouTube pour les vraies données ---
     if (YOUTUBE_API_KEY) {
         try {
             const ytApiUrl = `https://www.googleapis.com/youtube/v3/videos?id=${videoId}&part=snippet,statistics&key=${YOUTUBE_API_KEY}`;
@@ -113,34 +105,26 @@ app.post('/api/add-video', async (req, res) => {
             simulatedData.uploader = item.snippet.channelTitle;
             simulatedData.viewCount = parseInt(item.statistics.viewCount, 10);
         } catch (error) {
-            console.error("Erreur lors de l'appel à l'API YouTube:", error.message);
+            console.error("Erreur API YouTube:", error.message);
         }
     }
 
-    // --- Sauvegarde dans la VRAIE base de données ---
-    try {
-        const result = await pool.query(
-            `INSERT INTO videos (youtubeVideoId, title, uploader, keywords, summary, adminAnnotation, viewCount)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             RETURNING *`,
-            [
-                videoId,
-                simulatedData.title,
-                `${simulatedData.uploader} • ${simulatedData.viewCount ? (simulatedData.viewCount / 1000).toFixed(0) + 'K' : 'N/A'} vues`,
-                simulatedData.keywords,
-                simulatedData.summary,
-                adminAnnotation,
-                simulatedData.viewCount
-            ]
-        );
-        
-        // Renvoie la nouvelle vidéo (qui vient de la DB) au frontend
-        res.status(201).json(result.rows[0]); 
+    const newVideo = {
+        id: 'vid_' + Date.now(), // ID unique basé sur le temps
+        youtubevideoid: videoId,
+        title: simulatedData.title,
+        uploader: `${simulatedData.uploader} • ${simulatedData.viewCount ? (simulatedData.viewCount / 1000).toFixed(0) + 'K' : 'N/A'} vues`,
+        keywords: simulatedData.keywords,
+        summary: simulatedData.summary,
+        adminannotation: adminAnnotation,
+        viewcount: simulatedData.viewCount
+    };
 
-    } catch (err) {
-        console.error(err);
-        res.status(500).json({ message: "Erreur lors de l'écriture dans la base de données." });
-    }
+    // Sauvegarde dans la "DB" (le cache et le fichier)
+    allVideos.unshift(newVideo); // Ajoute au cache
+    await saveDb(); // Sauvegarde sur le disque
+    
+    res.status(201).json(newVideo); 
 });
 
 // Route 3 : Proxy pour les miniatures
@@ -154,13 +138,11 @@ app.get('/api/thumbnail', (req, res) => {
 });
 
 // Route 4 : Servir la "Vitrine" (index.html)
-// Doit être la dernière route
 app.get('*', (req, res) => {
     res.sendFile(path.join(__dirname, 'index.html'));
 });
 
 // --- Démarrage du serveur ---
-// Démarre d'abord la DB, puis le serveur
 initDb().then(() => {
     app.listen(port, () => {
         console.log(`Serveur démarré sur http://localhost:${port}`);
